@@ -88,7 +88,7 @@ function cliError(stage, category, message) {
 }
 
 const skillRoutingStage = 'classifySkill';
-export const skillRoutingTimeoutMs = 12000;
+export const skillRoutingTimeoutMs = 20000;
 
 function parseOutput(stage, parse) {
   try {
