@@ -26,7 +26,7 @@ export async function deliverSkillContent(tg, store, delivery, chatId, pause = (
   }
   for (let index = messageIds.length; index < steps.length; index++) {
     const { method, body } = steps[index];
-    await store.saveDeliveryProgress(delivery, { messageIds, inFlight:true });
+    if (await store.saveDeliveryProgress(delivery, { messageIds, inFlight:true }) === false) return null;
     let sent;
     try {
       sent = await tg.call(method, {

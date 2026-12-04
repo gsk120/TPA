@@ -9,6 +9,7 @@ import { queueCalendarChange } from './calendar-sync/outbox.js';
 import { calendarStateKey, isPendingInChat, liveCalendarState } from './context.js';
 import { jobDebug } from './diagnostics.js';
 import { isActive } from './tasks.js';
+import { canStartFinanceBudget, saveFinanceAction } from './finance-store.js';
 
 export async function persistTaskChange(c,familyId,actor,{before,after,reason,requireActive,restoreCancellation},{origin='local'}={}) {
   if (before) {
@@ -184,7 +185,7 @@ export class Store {
     if (!rows.length) throw new Error('작업 실행 권한이 만료됐습니다.');
     return rows[0].decision;
   }
-  async finishSkillRouting(job, reply, { failed = false, waiting = false, calendarPending, delivery, button, choice } = {}) {
+  async finishSkillRouting(job, reply, { failed = false, waiting = false, calendarPending, delivery, button, choice, finance } = {}) {
     return this.tx(async c => {
       const { rowCount } = await c.query(
         "update assistant.jobs set status=$4,error=$5,finished_at=now(),payload=payload || jsonb_build_object('_skillOutcome',$6::text) where family_id=$1 and id=$2 and lease=$3 and status='running' and lease_until>now()",
@@ -192,6 +193,11 @@ export class Store {
           failed ? 'failed' : waiting ? 'waiting' : 'success']
       );
       if (!rowCount) throw new Error('작업 실행 권한이 만료됐습니다.');
+      if (finance) {
+        await saveFinanceAction(c, this.familyId, finance);
+        if (finance.request) return reply;
+        delivery = {...delivery, finance:{binding:finance.schedule.binding}};
+      }
       let context;
       if (calendarPending) {
         const { actor, chatId } = job.payload;
@@ -408,12 +414,21 @@ export class Store {
     });
   }
   async saveDeliveryProgress(d, progress) {
-    const {rowCount} = await this.pool.query(
-      "update assistant.deliveries set result=jsonb_set(result,'{progress}',$3::jsonb) where family_id=$1 and id=$2 and status='sending' and attempts=$4",
-      [this.familyId, d.id, progress, d.attempts + 1]
-    );
-    if (!rowCount) throw Object.assign(new Error('텔레그램 발송 상태 확인에 실패했어요.'), { uncertain:true });
+    const save = async client => {
+      const {rowCount} = await client.query(
+        "update assistant.deliveries set result=jsonb_set(result,'{progress}',$3::jsonb) where family_id=$1 and id=$2 and status='sending' and attempts=$4",
+        [this.familyId, d.id, progress, d.attempts + 1]
+      );
+      if (!rowCount) throw Object.assign(new Error('텔레그램 발송 상태 확인에 실패했어요.'), { uncertain:true });
+      return true;
+    };
+    if (progress.inFlight && d.result.delivery.finance?.day) {
+      const started = await this.tx(async client =>
+        await canStartFinanceBudget(client, this.familyId, d.result.delivery) && save(client));
+      if (!started) return false;
+    } else await save(this.pool);
     d.result.progress = progress;
+    return true;
   }
   async issues() { return (await this.pool.query("select id,status,created_at from assistant.deliveries where family_id=$1 and status in ('uncertain','failed') order by created_at desc limit 20", [this.familyId])).rows; }
   async backup() {

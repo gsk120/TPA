@@ -6,6 +6,7 @@ import { CalendarOutputValidationError, calendarAnswerIntents, calendarDeferredI
 import { kst } from '../time.js';
 import { dateTimePolicy } from './date-time-policy.js';
 import { skillRoutingPrompt, skillRoutingSchema, validateSkillRouting } from './skill-routing.js';
+import { financeIntentPrompt, financeIntentSchema } from '../skills/finance.js';
 import { errorFields, jobDebug } from '../diagnostics.js';
 
 export function childEnvironment(env = process.env) {
@@ -110,7 +111,7 @@ function parseOutput(stage, parse) {
   }
 }
 
-async function readRoutingResult(resultPath) {
+async function readRoutingResult(resultPath, stage) {
   const file = await open(resultPath, 'r');
   try {
     const limit = 2048;
@@ -121,7 +122,7 @@ async function readRoutingResult(resultPath) {
       if (!bytesRead) return buffer.toString('utf8', 0, length);
       length += bytesRead;
     }
-    throw cliError(skillRoutingStage, 'output-limit', 'AI 응답이 너무 커서 담당 기능을 확인하지 못했어요.');
+    throw cliError(stage, 'output-limit', 'AI 응답이 너무 커서 요청을 분류하지 못했어요.');
   } finally {
     await file.close();
   }
@@ -145,9 +146,23 @@ export class Codex {
       throw cliError(skillRoutingStage, 'invalid-output', 'AI 응답 형식에서 담당 기능을 확인하지 못했어요.');
     }
   }
+  async classifyFinance(text, signal) {
+    const stage = 'classifyFinance';
+    const raw = await this.run(financeIntentPrompt(text), financeIntentSchema, signal, stage);
+    try {
+      return parseOutput(stage, () => {
+        const value = JSON.parse(raw);
+        if (!value || Object.keys(value).length !== 2 || !financeIntentSchema.properties.intent.enum.includes(value.intent)
+            || (value.time !== null && typeof value.time !== 'string')) throw new Error('Invalid Finance intent');
+        return value;
+      });
+    } catch {
+      throw cliError(stage, 'invalid-output', 'AI 응답 형식에서 가계부 요청을 확인하지 못했어요.');
+    }
+  }
   async run(prompt, outputSchema, signal, stage) {
     signal?.throwIfAborted();
-    const routing = stage === skillRoutingStage;
+    const routing = stage === skillRoutingStage || stage === 'classifyFinance';
     const timeout = routing ? (this.cfg.skillRoutingTimeout ?? skillRoutingTimeoutMs) : this.cfg.codexTimeout;
     jobDebug('codex.prepare', { stage, timeoutMs:timeout });
     if (Buffer.byteLength(prompt) > 500000) throw new Error('자료가 커서 AI 입력 한도를 초과했어요. 범위를 나눠주세요.');
@@ -209,7 +224,7 @@ export class Codex {
       });
       jobDebug('codex.output.read', { stage });
       try {
-        return routing ? await readRoutingResult(resultPath) : await readFile(resultPath, 'utf8');
+        return routing ? await readRoutingResult(resultPath, stage) : await readFile(resultPath, 'utf8');
       } catch (error) {
         jobDebug('codex.output.read.error', { stage, ...errorFields(error) });
         throw error;

@@ -25,7 +25,7 @@ const listen = (server,endpoint) => new Promise((ok,no)=>{
 });
 // Serialize bind/recovery across cooperating processes. Never infer socket ownership
 // from a PID or an unauthenticated protocol response. Ambiguous errors fail closed.
-async function listenEndpoint(server,endpoint){
+export async function listenEndpoint(server,endpoint){
  if(process.platform==='win32')return listen(server,endpoint);
  const guard=endpoint+'.recovery';
  for(let i=0;;i++){

@@ -15,6 +15,10 @@ import {createCalendarSkill,inspectCalendarEntry} from './skills/calendar.js';
 import {debugEvent,errorFields,jobDebug,jobTrace,withJobTrace} from './diagnostics.js';
 import {calendarSettings} from './calendar-sync/google.js';
 import {runCalendarSync} from './calendar-sync/worker.js';
+import {createFinanceSkill} from './skills/finance.js';
+import {createFinanceApi,financeSettings} from './finance-api.js';
+import {createFinanceSubmissionRunner,runFinanceBudget} from './finance-worker.js';
+import {startFinanceResultServer} from './finance-ipc.js';
 let stopping=false;const shutdown=new AbortController();
 let runtime;
 function stop(){stopping=true;shutdown.abort();}
@@ -25,7 +29,7 @@ const startupCodes = new Set([
  'ENOTFOUND','EAI_AGAIN','ECONNREFUSED','ECONNRESET','ETIMEDOUT','EPIPE','ENETUNREACH','EHOSTUNREACH',
  'UND_ERR_CONNECT_TIMEOUT','UND_ERR_SOCKET','ENOENT','EACCES','EPERM','EADDRINUSE',
  'CERT_HAS_EXPIRED','UNABLE_TO_VERIFY_LEAF_SIGNATURE','SELF_SIGNED_CERT_IN_CHAIN','ERR_TLS_CERT_ALTNAME_INVALID',
- 'ERR_INVALID_URL','BOT_ALREADY_RUNNING','WEBHOOK_CONFIGURED'
+ 'ERR_INVALID_URL','BOT_ALREADY_RUNNING','WEBHOOK_CONFIGURED','FINANCE_SOCKET_CONFIG'
 ]);
 function startupError(error) {
  for (const item of [error, error?.cause]) {
@@ -41,8 +45,10 @@ function startupError(error) {
 async function main(stage){
  stage('환경설정 확인');
  const cfg=config(),tg=new Telegram(cfg.token,fetch,shutdown.signal),ai=new Codex(cfg);
+ const finance=financeSettings();
  const dispatchJob=createSkillRouter({
-  skills:[createCalendarSkill()],inspectCalendar:inspectCalendarEntry,
+  skills:[createCalendarSkill(),...(finance?[createFinanceSkill(finance)]:[])],inspectCalendar:inspectCalendarEntry,
+  authorizeSkill:(skillId,{job})=>skillId==='finance'&&String(job.payload.chatId)===finance?.chatId,
   classifySkill:async (text,signal)=>{
    try{return await ai.classifySkill(text,signal);}
    catch(error){if(error.codexFailure)console.error('Codex CLI 실패',error.codexFailure.stage,error.codexFailure.category);throw error;}
@@ -55,6 +61,8 @@ async function main(stage){
  stage('Supabase 연결 설정 및 TLS 인증서 확인');
  const pool=await Store.openPool(cfg),families=new Families(pool,bot.id);
  const busy=new Set();
+ const financeSubmissions=finance&&createFinanceSubmissionRunner(families,finance,shutdown.signal);
+ let closeFinanceResults;
  try{
   stage('Supabase 접속 및 봇 상태 초기화');
   await families.init();
@@ -62,6 +70,10 @@ async function main(stage){
   await families.lock();
   stage('Supabase 텔레그램 수신 위치 조회');
   let offset=await families.cursor();
+  if(finance){
+   stage('가계부 결과 수신 소켓 초기화');
+   closeFinanceResults=await startFinanceResultServer(finance,families);
+  }
   stage('운영 루프 실행');
   runtime.ready();
   console.log('토비 시작. 가족 그룹 관리자가 /setup으로 연결하세요. 종료 Ctrl+C.');
@@ -91,7 +103,7 @@ async function main(stage){
      if(!job.payload.button&&!job.payload.text.startsWith('/')&&!quickCommand(job.payload.text))await store.schedule('accepted:'+job.id,'요청을 접수했어요. 순서대로 처리한 뒤 결과를 알려드릴게요.');
      phase='dispatch';
      await withJobTrace(trace,()=>dispatchJob({job,store,ai,now:new Date(),signal,options:{
-      settings:state.settings,settingsVersion:state.settings_version,authorize:async()=>{
+      settings:state.settings,settingsVersion:state.settings_version,notifyFinance:financeSubmissions?.notify,authorize:async()=>{
        jobDebug('worker.authorize.start');
        await authorize(f,job.payload.actor);
        jobDebug('worker.authorize.done');
@@ -132,12 +144,25 @@ async function main(stage){
     const structured = d.result?.delivery;
     let ids;
     if (structured) {
-     try { await verifyMember(tg,f.chat_id,structured.actor); }
-     catch (cause) {
-      if (cause.message.startsWith('권한 확인')) throw new Error('텔레그램 원래 요청자의 그룹 권한이 만료됐어요.', { cause });
-      throw cause;
+     if (structured.finance) {
+      const latest=await families.family(f.chat_id);
+      if (structured.finance.binding!==finance?.binding || f.chat_id!==finance.chatId || !latest?.active || latest.id!==f.id) {
+       await store.deliveryResult(d,'cancelled',{});
+       continue;
+      }
+     }
+     if (structured.actor || !structured.finance?.day) {
+      try { await verifyMember(tg,f.chat_id,structured.actor); }
+      catch (cause) {
+       if (cause.message.startsWith('권한 확인')) throw new Error('텔레그램 원래 요청자의 그룹 권한이 만료됐어요.', { cause });
+       throw cause;
+      }
      }
      ids=await deliverSkillContent(tg,store,d,f.chat_id);
+     if (ids===null) {
+      await store.deliveryResult(d,'cancelled',{});
+      continue;
+     }
     } else ids=await tg.send(f.chat_id,d.text,memory?.replyMarkup);
     deliveryPhase='result-save';
     await store.deliveryResult(d,'sent',{messageIds:ids,chatId:f.chat_id,...(!structured && {
@@ -153,8 +178,12 @@ async function main(stage){
    }
    await pause(3100);
   }}catch{console.error('발송·DB 확인 실패.');await pause(10000);}if(!sent)await pause(1500);}};
-  await Promise.all([poll(),worker(),worker(),scheduler(),deliver(),runCalendarSync(pool,calendarSettings(),shutdown.signal)]);
- }finally{await families.close();}
+  await Promise.all([poll(),worker(),worker(),scheduler(),deliver(),runCalendarSync(pool,calendarSettings(),shutdown.signal),
+   ...(financeSubmissions?[financeSubmissions.run()]:[]),
+   ...(finance&&cfg.scheduler?[runFinanceBudget(families,finance,createFinanceApi(finance),shutdown.signal)]:[])]);
+ }finally{
+  try{await closeFinanceResults?.();}finally{await families.close();}
+ }
 }
 async function boot(){
  let phase = '로컬 제어 채널 초기화';

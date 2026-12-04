@@ -1,6 +1,7 @@
 import { buttonFor } from '../buttons.js';
 import { errorFields, jobDebug, jobTrace } from '../diagnostics.js';
 import { textResult, validateSkillResult } from './skill.js';
+import { financeAction } from '../skills/finance.js';
 
 const calendarCommit = Symbol('Calendar commit');
 const calendarPending = Symbol('Calendar pending update');
@@ -42,6 +43,7 @@ export async function completeSkillResult({ job, store, now, signal, options }, 
   }
 
   const choiceButtons = buttons.filter(button => button.value !== undefined);
+  const finance = skillId === 'finance' ? result[financeAction] : undefined;
   const button = choiceButtons.length
     ? buttonFor(job, now, { kind:'skill-choice', skillId, choices:choiceButtons.map(button => button.value) },
       choiceButtons.map(button => button.label))
@@ -54,14 +56,18 @@ export async function completeSkillResult({ job, store, now, signal, options }, 
   const delivery = needsStructuredDelivery
     ? { chatId:String(job.payload.chatId), actor:String(job.payload.actor), content, replyMarkup } : undefined;
   const pending = skillId === 'calendar' ? result[calendarPending] : undefined;
-  return store.finishSkillRouting(job, reply, {
+  const completion = store.finishSkillRouting(job, reply, {
     failed:status === 'failed',
     ...(status === 'waiting' && { waiting:true }),
     ...(pending && { calendarPending:pending }),
     ...(delivery && { delivery }),
     ...(button && { button }),
+    ...(finance && { finance }),
     ...(choice && { choice })
   });
+  if (!finance?.request) return completion;
+  // Wake the durable queue even if the database connection drops during COMMIT.
+  return completion.finally(() => options?.notifyFinance?.());
 }
 
 export function recordSkillFailure(store, job, error, userMessage) {

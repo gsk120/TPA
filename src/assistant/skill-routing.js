@@ -38,5 +38,6 @@ export function skillRoutingPrompt(text) {
 - unknown: 카탈로그의 담당 범위 밖일 때 [].
 기능 카탈로그: ${JSON.stringify(skillCatalog)}
 예: '수영 추가해줘', '모레 세탁소', '장보기 끝', '사진 찍는 날 잡아줘'는 single/calendar. '예약 때 찍은 사진 찾아줘'는 single/photo. '예약 메일을 찾아서 그 날짜를 일정에 넣어줘'는 multiple/mail,calendar.
+'매일 저녁 8시에 가계부 알려줘', '예산 알림 꺼줘'는 single/finance. '카드 대금 납부일을 일정에 넣어줘'는 single/calendar.
 입력 JSON: ${JSON.stringify({ text })}`;
 }
